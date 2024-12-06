@@ -7,3 +7,4 @@ tqdm
 torch
 wandb
 onnx
+tyro
