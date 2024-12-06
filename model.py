@@ -8,6 +8,10 @@ from typing import Union, Dict, Optional
 from onnx import numpy_helper
 import onnxruntime as ort
 
+from tinyphysics import VOCAB_SIZE
+
+N_EMBED = 128
+
 
 class PlanModel(nn.Module):
   def __init__(self, plan_steps: int, dim: int, vocab_size: int):
@@ -34,36 +38,25 @@ class PlanModel(nn.Module):
     return torch.mean(h, dim=-2) # (B, T, self.dim)
 
 
-class SimModelWithCritic(nn.Module):
-  def __init__(self, plan_steps: int, onnx_model: Optional[Union[str, Path]]=None):
+class Critic(nn.Module):
+  def __init__(self, plan_steps: int):
     super().__init__()
-    self.sim_model = SimModel()
-    if onnx_model is not None:
-      self.sim_model.load_from_onnx(onnx_model)
-
     self.plan_model = PlanModel(plan_steps, self.sim_model.dim, self.sim_model.vocab_size)
     self.critic_head = nn.Sequential(
       FeedForward(self.sim_model.dim*2, self.sim_model.dim*2),
       nn.Linear(self.sim_model.dim*2, 1)
     )
 
-  def forward(self, states:Tensor, tokens:Tensor, plan_states:Tensor, plan_tokens:Tensor) -> Dict[str,Tensor]:
-    sim_out = self.sim_model(states, tokens)
+  def forward(self, h:Tensor, plan_states:Tensor, plan_tokens:Tensor) -> Dict[str,Tensor]:
     h_plan = self.plan_model(plan_states, plan_tokens)
-
-    h = torch.cat([sim_out["h"], h_plan], dim=-1)
-    out = self.critic_head(h)
-
-    return {
-      "logits": sim_out["logits"],
-      "out": out,
-    }
+    h = torch.cat([h, h_plan], dim=-1)
+    return self.critic_head(h)
 
 
 class SimModel(nn.Module):
   def __init__(self):
     super().__init__()
-    self.vocab_size, self.dim, self.seq_len = 1024, 128, 20
+    self.vocab_size, self.dim, self.seq_len = 1024, N_EMBED, 20
     self.wt_embedding = nn.Linear(4, self.dim // 2)
     self.wt2_embedding = nn.Embedding(self.vocab_size, self.dim // 2)
     self.wp_embedding = nn.Embedding(self.seq_len, self.dim)
