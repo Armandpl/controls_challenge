@@ -1,10 +1,11 @@
 from pathlib import Path
 from tinyphysics import CONTEXT_LENGTH, get_data, DATASET_PATH, COST_END_IDX, LataccelTokenizer, MAX_ACC_DELTA
-from tqdm import tqdm
+from tqdm import trange
 from model import SimModel
 import torch
 import numpy as np
 import random
+from tensordict import TensorDict
 
 
 PLAN_STEPS = 20 # same as context
@@ -64,7 +65,7 @@ class Env:
     self.sim_model = self.sim_model.cuda()
 
   def step(self, actions: torch.Tensor):
-    self.action_history = torch.cat((self.action_history, actions), dim=1)
+    self.action_history = torch.cat((self.action_history.cuda().detach(), actions.unsqueeze(1)), dim=1)
     logits = self._run_model()['logits'][:, -1] / 0.8
     new_tokens = torch.distributions.Categorical(logits=logits).sample()
     # TODO clip pred using max delta accel
@@ -77,48 +78,50 @@ class Env:
     target_lataccel = tokenizer.decode(self.data['target_lataccel'][:, self.step_idx].numpy())
     current_lataccel = tokenizer.decode(self.lataccel_history[:, -1].numpy())
     tracking_error = (target_lataccel - current_lataccel)**2
-    rewards = np.exp(-tracking_error / 0.08)
-    import code; code.interact(local=locals())
+    rewards = torch.from_numpy(np.exp((-tracking_error / 0.08))).reshape(-1, 1) # (N_envs, 1)
 
     obs = self._get_obs()
-    done = self.step_idx == MIN_LEN
+    done = torch.Tensor([self.step_idx == COST_END_IDX-1] * self.N_envs).view(-1, 1) # (N_envs, 1)
 
     return obs, rewards, done
 
   def _run_model(self):
     context_states = self.data['states'][:, self.step_idx-CONTEXT_LENGTH:self.step_idx]
     context_actions = self.action_history[:, self.step_idx-CONTEXT_LENGTH:self.step_idx]
-    context_state = torch.cat((context_actions, context_states), dim=2)
+    context_state = torch.cat((context_actions, context_states.cuda().detach()), dim=2)
     context_tokens = self.lataccel_history[:, self.step_idx-CONTEXT_LENGTH:self.step_idx]
     # TODO do we need to del to unload from gpu?
-    return self.sim_model(context_state.cuda(), context_tokens.cuda())
+    return self.sim_model(context_state, context_tokens.cuda())
 
   def _get_obs(self):
     # rerun sim model with decoded lataccel and action to embed current state for actor/critic
     h = self._run_model()['h']
 
-    obs =  {
-      "plan_tokens": self.data['plan_tokens'][:, self.step_idx],
-      "plan_states": self.data['plan_states'][:, self.step_idx],
-      "h": h[:, -1, :]
-    }
+    obs =  TensorDict({
+      "plan_tokens": self.data['plan_tokens'][:, self.step_idx].cuda(), # (N_envs, 20)
+      "plan_states": self.data['plan_states'][:, self.step_idx].cuda(), # (N_envs, 20, 3)
+      "h": h[:, -1, :] # (N_envs, n_embed)
+    }, batch_size=[self.N_envs])
     return obs
 
   def reset(self):
     self.step_idx = CONTEXT_LENGTH # we start with a full context
 
-    # we load data for N parallels episodes
+    # load data for N parallels episodes
     segments = [load_segment(f) for f in random.sample(self.files, self.N_envs)]
     keys = segments[0].keys()
     data = {k: np.stack([s[k] for s in segments], axis=0) for k in keys}
     # convert to torch
     self.data = {k: torch.from_numpy(data[k]) for k in keys}
     self.lataccel_history = self.data['target_lataccel'][:, :self.step_idx].clone()
-    self.action_history = self.data['steer_command'][:, :self.step_idx].clone()
+    self.action_history = self.data['steer_command'][:, :self.step_idx].clone().cuda()
 
     return self._get_obs()
 
 if __name__ == "__main__":
   env = Env(4)
-  env.reset()
-  env.step(torch.randn(4, 1, 1))
+  obs = env.reset()
+  print(f'obs.shape: {obs.shape}')
+  for k,v in obs.items():
+    print(f'{k}: {v.shape}')
+  env.step(torch.randn(4, 1).cuda())

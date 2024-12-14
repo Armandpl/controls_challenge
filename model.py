@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Union, Dict, Optional
 from onnx import numpy_helper
 import onnxruntime as ort
+from tensordict import TensorDict
 
 from tinyphysics import VOCAB_SIZE
 
@@ -25,7 +26,7 @@ class PlanModel(nn.Module):
     self.layer_norm_f = nn.LayerNorm(self.dim)
 
   def forward(self, plan_states:Tensor, plan_tokens:Tensor) -> Tensor:
-    B, T, _, _ = plan_states.shape
+    B  = plan_states.shape[0]
     allpos = torch.arange(0, self.plan_steps, device=plan_states.device).reshape(1, -1)
     tok_emb = self.wt_embedding(plan_states)
     tok2_emb = self.wt2_embedding(plan_tokens)
@@ -33,30 +34,30 @@ class PlanModel(nn.Module):
     pos_emb = self.wp_embedding(allpos)
 
     h = tok_emb + pos_emb
-    h = self.h(h.view(B*T, self.plan_steps, -1)).view(B, T, self.plan_steps, -1)
+    h = self.h(h)
     h = self.layer_norm_f(h)
-    return torch.mean(h, dim=-2) # (B, T, self.dim)
+    return torch.mean(h, dim=-2) # (B, self.dim)
 
 
 class Critic(nn.Module):
   def __init__(self, plan_steps: int):
     super().__init__()
-    self.plan_model = PlanModel(plan_steps, self.sim_model.dim, self.sim_model.vocab_size)
+    self.plan_model = PlanModel(plan_steps, N_EMBED, VOCAB_SIZE)
     self.critic_head = nn.Sequential(
-      FeedForward(self.sim_model.dim*2, self.sim_model.dim*2),
-      nn.Linear(self.sim_model.dim*2, 1)
+      FeedForward(N_EMBED*2, N_EMBED*2),
+      nn.Linear(N_EMBED*2, 1)
     )
 
-  def forward(self, h:Tensor, plan_states:Tensor, plan_tokens:Tensor) -> Dict[str,Tensor]:
-    h_plan = self.plan_model(plan_states, plan_tokens)
-    h = torch.cat([h, h_plan], dim=-1)
+  def forward(self, obs: TensorDict) -> Dict[str,Tensor]:
+    h_plan = self.plan_model(obs['plan_states'], obs['plan_tokens'])
+    h = torch.cat([obs['h'], h_plan], dim=-1)
     return self.critic_head(h)
 
 
 class SimModel(nn.Module):
   def __init__(self):
     super().__init__()
-    self.vocab_size, self.dim, self.seq_len = 1024, N_EMBED, 20
+    self.vocab_size, self.dim, self.seq_len = VOCAB_SIZE, N_EMBED, 20
     self.wt_embedding = nn.Linear(4, self.dim // 2)
     self.wt2_embedding = nn.Embedding(self.vocab_size, self.dim // 2)
     self.wp_embedding = nn.Embedding(self.seq_len, self.dim)
@@ -186,3 +187,12 @@ class TransformerBlock(nn.Module):
 if __name__ == "__main__":
   sim_model = SimModel()
   sim_model.load_from_onnx("models/tinyphysics.onnx")
+
+  B, T = 4, 20
+  dummy_inputs = TensorDict({
+    'plan_states': torch.randn(B,T,3),
+    'plan_tokens': torch.randint(VOCAB_SIZE, (B,T)),
+    'h': torch.randn(B, N_EMBED)
+  })
+  critic = Critic(20)
+  critic(dummy_inputs)
