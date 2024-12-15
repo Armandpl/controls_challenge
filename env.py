@@ -114,7 +114,13 @@ class Env:
     self.step_idx = CONTEXT_LENGTH # we start with a full context
 
     # load data for N parallels episodes
-    segments = [load_segment(f) for f in random.sample(self.files, self.N_envs)]
+    # TODO cleanup
+    segments = []
+    while len(segments) < self.N_envs:
+      s = load_segment(random.sample(self.files, 1)[0])
+      if s is not None:
+        segments.append(s)
+
     keys = segments[0].keys()
     data = {k: np.stack([s[k] for s in segments], axis=0) for k in keys}
 
