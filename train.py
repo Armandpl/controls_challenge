@@ -11,21 +11,22 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 import torch.optim as optim
+import wandb
 
 from env import Env, PLAN_STEPS
 from model import Critic
-
+torch.autograd.set_detect_anomaly(True)
 
 @dataclass
 class Args:
-  track: bool = False
+  track: bool = True
   # algorithm specific arguments
   total_timesteps: int = 500000
   learning_rate: float = 2.5e-4
   num_envs: int = 4 # number of parallel rollouts
   num_steps: int = 128 # the number of steps to run for each environment per update
   num_minibatches: int = 4
-  update_epochs: int = 4 # the K epochs to update the policy
+  update_epochs: int = 128 # the K epochs to update the policy
   anneal_lr: bool = True
   gamma: float = 0.99
   max_grad_norm: float = 10.0 # gradient clipping
@@ -44,11 +45,17 @@ def linear_schedule(start_e: float, end_e: float, duration: int, t: int):
 
 
 class Writer:
-  def __init__(self, track: bool):
-    self.track = track
-  def log(self, to_log):
+  def __init__(self, args):
+    self.track = args.track
+    if args.track:
+      wandb.init(
+        project="controls_challenge_rl",
+        config=vars(args),
+        monitor_gym=True,
+      )
+  def log(self, to_log: dict, global_step: int):
     if self.track:
-      wandb.log(to_log)
+      wandb.log({**to_log, 'global_step': global_step})
     else:
       print(to_log)
 
@@ -58,16 +65,9 @@ if __name__ == "__main__":
   args.batch_size = int(args.num_envs * args.num_steps)
   args.minibatch_size = int(args.batch_size // args.num_minibatches)
   args.num_iterations = args.total_timesteps // args.batch_size
-  if args.track:
-    import wandb
-
-    wandb.init(
-      project="controls_challenge",
-      config=vars(args),
-      monitor_gym=True,
-    )
 
   device = torch.device("cuda")
+  writer = Writer(args)
 
   # env setup
   env = Env(args.num_envs)
@@ -87,7 +87,6 @@ if __name__ == "__main__":
 
   # storage setup
   obs = torch.stack([torch.zeros_like(next_obs) for _ in range(args.num_steps)])
-  # actions = torch.zeros((args.num_steps, args.num_envs, 1)).to(device)
   rewards = torch.zeros((args.num_steps, args.num_envs)).to(device)
   dones = torch.zeros((args.num_steps, args.num_envs)).to(device)
   values = torch.zeros((args.num_steps, args.num_envs)).to(device)
@@ -100,7 +99,7 @@ if __name__ == "__main__":
       q_optimizer.param_groups[0]["lr"] = lrnow
       actor_optimizer.param_groups[0]["lr"] = lrnow
 
-    for step in range(0, args.num_steps):
+    for step in trange(0, args.num_steps):
       global_step += args.num_envs
       obs[step] = next_obs
       dones[step] = next_done
@@ -116,12 +115,11 @@ if __name__ == "__main__":
       else:
         # TODO: exploration?
         action = actor(next_obs)
-        # actions[step] = action
 
       # execute the game and log data
       next_obs, reward, next_done = env.step(action)
-      rewards[step] = reward.squeeze(-1).to(device)
-      next_done = next_done.squeeze(-1).to(device)
+      rewards[step] = reward.squeeze(-1).to(device).detach()
+      next_done = next_done.squeeze(-1).to(device).detach()
 
     # Compute Q(lambda) targets
     with torch.no_grad():
@@ -139,12 +137,13 @@ if __name__ == "__main__":
           )
 
     # flatten the batch
+    writer.log({'lambda_returns': returns.mean().cpu().item()}, global_step=global_step)
     b_obs = torch.cat([obs[i] for i in range(obs.shape[0])], dim=0)
     b_returns = returns.reshape(-1)
 
     # Optimizing the Q-network
     b_inds = np.arange(args.batch_size)
-    for epoch in range(args.update_epochs):
+    for epoch in trange(args.update_epochs):
       np.random.shuffle(b_inds)
       for start in range(0, args.batch_size, args.minibatch_size):
         end = start + args.minibatch_size
@@ -158,9 +157,15 @@ if __name__ == "__main__":
         loss.backward()
         nn.utils.clip_grad_norm_(q_network.parameters(), args.max_grad_norm)
         q_optimizer.step()
+        writer.log({'q_network_loss': loss.cpu().item()}, global_step=global_step)
 
-    # TODO after warmup?
-    # TODO optimize the actor
+    # TODO warmup?
+    actor_optimizer.zero_grad()
+    actor_loss = -q_network(b_obs).mean() # max value
+    actor_loss.backward()
+    nn.utils.clip_grad_norm_(actor.parameters(), args.max_grad_norm)
+    actor_optimizer.step()
+    writer.log({'actor_loss': actor_loss.cpu().item()}, global_step=global_step)
 
     # writer.add_scalar("losses/td_loss", loss, global_step)
     # writer.add_scalar("losses/q_values", old_val.mean().item(), global_step)
