@@ -15,28 +15,23 @@ import wandb
 
 from env import Env, PLAN_STEPS
 from model import Critic
+from tinyphysics import STEER_RANGE
 torch.autograd.set_detect_anomaly(True)
 
 @dataclass
 class Args:
   track: bool = True
   # algorithm specific arguments
-  total_timesteps: int = 1000000
+  total_timesteps: int = 2_000_000
   learning_rate: float = 2.5e-4
-  num_envs: int = 16 # number of parallel rollouts
-  num_steps: int = 128 # the number of steps to run for each environment per update
-  num_minibatches: int = 4 # TODO this should depend on num_envs
-  update_epochs: int = 16 # the K epochs to update the q_network
-  anneal_lr: bool = True
-  gamma: float = 0.99
+  num_envs: int = 256 # number of parallel rollouts
+  num_steps: int = 64 # the number of steps to run for each environment per update
+  num_minibatches: int = 32 # TODO this should depend on num_envs
+  update_epochs: int = 4 # the K epochs to update the q_network
+  anneal_lr: bool = False
+  gamma: float = 0.98
   max_grad_norm: float = 10.0 # gradient clipping
   q_lambda: float = 0.65
-
-
-# def layer_init(layer, std=np.sqrt(2), bias_const=0.0):
-#   torch.nn.init.orthogonal_(layer.weight, std)
-#   torch.nn.init.constant_(layer.bias, bias_const)
-#   return layer
 
 
 def linear_schedule(start_e: float, end_e: float, duration: int, t: int):
@@ -74,7 +69,7 @@ if __name__ == "__main__":
 
   # agent setup
   q_network = Critic(PLAN_STEPS).to(device)
-  actor = Critic(PLAN_STEPS).to(device)
+  actor = Critic(PLAN_STEPS, bounds=STEER_RANGE[1]).to(device)
   q_optimizer = optim.RAdam(q_network.parameters(), lr=args.learning_rate)
   actor_optimizer = optim.RAdam(actor.parameters(), lr=args.learning_rate)
 
@@ -98,6 +93,7 @@ if __name__ == "__main__":
       lrnow = frac * args.learning_rate
       q_optimizer.param_groups[0]["lr"] = lrnow
       actor_optimizer.param_groups[0]["lr"] = lrnow
+      writer.log({'lr': lrnow}, global_step=global_step)
 
     for step in range(0, args.num_steps):
       global_step += args.num_envs
@@ -125,15 +121,15 @@ if __name__ == "__main__":
     with torch.no_grad():
       returns = torch.zeros_like(rewards).to(device)
       for t in reversed(range(args.num_steps)):
-        if t == args.num_steps - 1:
+        if t == args.num_steps - 1 or torch.any(next_done): # done = truncated
           next_value = q_network(next_obs).squeeze(-1)
-          nextnonterminal = 1.0 - next_done
-          returns[t] = rewards[t] + args.gamma * next_value * nextnonterminal
+          # nextnonterminal = 1.0 - next_done
+          returns[t] = rewards[t] + args.gamma * next_value # * nextnonterminal
         else:
-          nextnonterminal = 1.0 - dones[t + 1]
+          # nextnonterminal = 1.0 - dones[t + 1]
           next_value = values[t + 1]
           returns[t] = rewards[t] + args.gamma * (
-            args.q_lambda * returns[t + 1] + (1 - args.q_lambda) * next_value * nextnonterminal
+            args.q_lambda * returns[t + 1] + (1 - args.q_lambda) * next_value # * nextnonterminal
           )
 
     # flatten the batch
@@ -143,6 +139,7 @@ if __name__ == "__main__":
 
     # Optimizing the Q-network
     b_inds = np.arange(args.batch_size)
+    losses = []
     for epoch in range(args.update_epochs):
       np.random.shuffle(b_inds)
       for start in range(0, args.batch_size, args.minibatch_size):
@@ -157,9 +154,12 @@ if __name__ == "__main__":
         loss.backward()
         nn.utils.clip_grad_norm_(q_network.parameters(), args.max_grad_norm)
         q_optimizer.step()
-        writer.log({'q_network_loss': loss.cpu().item()}, global_step=global_step)
+        losses.append(loss.cpu().item())
+
+    writer.log({'q_network_loss': sum(losses)/len(losses)}, global_step=global_step)
 
     # TODO warmup?
+    # TODO minibatch?
     actor_optimizer.zero_grad()
     actor_loss = -q_network(b_obs).mean() # max value
     actor_loss.backward()
