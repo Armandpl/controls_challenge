@@ -21,12 +21,12 @@ torch.autograd.set_detect_anomaly(True)
 class Args:
   track: bool = True
   # algorithm specific arguments
-  total_timesteps: int = 500000
+  total_timesteps: int = 1000000
   learning_rate: float = 2.5e-4
-  num_envs: int = 4 # number of parallel rollouts
+  num_envs: int = 16 # number of parallel rollouts
   num_steps: int = 128 # the number of steps to run for each environment per update
-  num_minibatches: int = 4
-  update_epochs: int = 128 # the K epochs to update the policy
+  num_minibatches: int = 4 # TODO this should depend on num_envs
+  update_epochs: int = 16 # the K epochs to update the q_network
   anneal_lr: bool = True
   gamma: float = 0.99
   max_grad_norm: float = 10.0 # gradient clipping
@@ -99,7 +99,7 @@ if __name__ == "__main__":
       q_optimizer.param_groups[0]["lr"] = lrnow
       actor_optimizer.param_groups[0]["lr"] = lrnow
 
-    for step in trange(0, args.num_steps):
+    for step in range(0, args.num_steps):
       global_step += args.num_envs
       obs[step] = next_obs
       dones[step] = next_done
@@ -143,7 +143,7 @@ if __name__ == "__main__":
 
     # Optimizing the Q-network
     b_inds = np.arange(args.batch_size)
-    for epoch in trange(args.update_epochs):
+    for epoch in range(args.update_epochs):
       np.random.shuffle(b_inds)
       for start in range(0, args.batch_size, args.minibatch_size):
         end = start + args.minibatch_size
@@ -167,7 +167,4 @@ if __name__ == "__main__":
     actor_optimizer.step()
     writer.log({'actor_loss': actor_loss.cpu().item()}, global_step=global_step)
 
-    # writer.add_scalar("losses/td_loss", loss, global_step)
-    # writer.add_scalar("losses/q_values", old_val.mean().item(), global_step)
-    # print("SPS:", int(global_step / (time.time() - start_time)))
-    # writer.add_scalar("charts/SPS", int(global_step / (time.time() - start_time)), global_step)
+  torch.save(actor.state_dict(), 'models/actor.pt')
