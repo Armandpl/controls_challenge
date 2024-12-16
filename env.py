@@ -64,18 +64,23 @@ class Env:
     self.sim_model.load_from_onnx("./models/tinyphysics.onnx")
     self.sim_model = self.sim_model.cuda()
 
+    self.tokenizer = LataccelTokenizer()
+
   def step(self, actions: torch.Tensor):
     logits = self._run_model(actions)['logits'][:, -1] / 0.8
     new_tokens = torch.distributions.Categorical(logits=logits).sample()
-    # TODO clip pred using max delta accel
+    # clip accel delta
+    pred = self.tokenizer.decode(new_tokens.cpu().numpy())
+    current_lataccel = self.tokenizer.decode(self.lataccel_history[:, -1].cpu().numpy())
+    pred = np.clip(pred, current_lataccel - MAX_ACC_DELTA, current_lataccel + MAX_ACC_DELTA)
+    new_tokens = torch.from_numpy(self.tokenizer.encode(pred))
     self.lataccel_history = torch.cat((self.lataccel_history, new_tokens.unsqueeze(-1).cpu()), dim=1)
 
     self.step_idx += 1
 
     # compute reward
-    tokenizer = LataccelTokenizer()
-    target_lataccel = tokenizer.decode(self.data['target_lataccel'][:, self.step_idx].numpy())
-    current_lataccel = tokenizer.decode(self.lataccel_history[:, -1].numpy())
+    target_lataccel = self.tokenizer.decode(self.data['target_lataccel'][:, self.step_idx].numpy())
+    current_lataccel = self.tokenizer.decode(self.lataccel_history[:, -1].numpy())
     tracking_error = (target_lataccel - current_lataccel)**2
     rewards = torch.from_numpy(np.exp((-tracking_error / 0.08))).reshape(-1, 1) # (N_envs, 1)
 
