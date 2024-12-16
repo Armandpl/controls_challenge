@@ -14,6 +14,12 @@ from tinyphysics import VOCAB_SIZE
 N_EMBED = 128
 
 
+def layer_init(layer, std=np.sqrt(2), bias_const=0.0):
+  torch.nn.init.orthogonal_(layer.weight, std)
+  torch.nn.init.constant_(layer.bias, bias_const)
+  return layer
+
+
 class PlanModel(nn.Module):
   def __init__(self, plan_steps: int, dim: int, vocab_size: int):
     super().__init__()
@@ -40,18 +46,22 @@ class PlanModel(nn.Module):
 
 
 class Critic(nn.Module):
-  def __init__(self, plan_steps: int):
+  def __init__(self, plan_steps: int, bounds: Optional[float] = None):
     super().__init__()
+    self.bounds = bounds
     self.plan_model = PlanModel(plan_steps, N_EMBED, VOCAB_SIZE)
     self.critic_head = nn.Sequential(
       FeedForward(N_EMBED*2, N_EMBED*2),
-      nn.Linear(N_EMBED*2, 1)
+      layer_init(nn.Linear(N_EMBED*2, 1))
     )
 
   def forward(self, obs: TensorDict) -> Dict[str,Tensor]:
     h_plan = self.plan_model(obs['plan_states'], obs['plan_tokens'])
     h = torch.cat([obs['h'], h_plan], dim=-1)
-    return self.critic_head(h)
+    out = self.critic_head(h)
+    if self.bounds:
+      out = torch.tanh(out) * self.bounds
+    return out
 
 
 class SimModel(nn.Module):
