@@ -1,7 +1,7 @@
 from . import BaseController
 from controllers.pid import Controller as PIDController
 from model import SimModel, Critic
-from tinyphysics import CONTEXT_LENGTH, LataccelTokenizer
+from tinyphysics import CONTEXT_LENGTH, LataccelTokenizer, STEER_RANGE
 import torch
 import numpy as np
 from tensordict import TensorDict
@@ -17,7 +17,7 @@ class Controller(BaseController):
     self.sim_model = SimModel()
     self.sim_model.load_from_onnx("./models/tinyphysics.onnx")
 
-    self.actor = Critic(CONTEXT_LENGTH)
+    self.actor = Critic(CONTEXT_LENGTH, bounds=STEER_RANGE[1])
     self.actor.load_state_dict(torch.load('models/actor.pt'))
 
     self.lataccel_history = None
