@@ -25,7 +25,8 @@ class Args:
   total_timesteps: int = 2_000_000
   learning_rate: float = 2.5e-4
   num_envs: int = 256 # number of parallel rollouts
-  num_steps: int = 64 # the number of steps to run for each environment per update
+  num_steps: int = 20 # the number of steps to run for each environment per update
+  max_steps: int = 20
   num_minibatches: int = 32 # TODO this should depend on num_envs
   update_epochs: int = 4 # the K epochs to update the q_network
   anneal_lr: bool = False
@@ -65,7 +66,7 @@ if __name__ == "__main__":
   writer = Writer(args)
 
   # env setup
-  env = Env(args.num_envs)
+  env = Env(N_envs=args.num_envs, max_steps=args.max_steps)
 
   # agent setup
   q_network = Critic(PLAN_STEPS).to(device)

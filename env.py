@@ -1,5 +1,5 @@
 from pathlib import Path
-from tinyphysics import CONTEXT_LENGTH, get_data, DATASET_PATH, COST_END_IDX, LataccelTokenizer, MAX_ACC_DELTA
+from tinyphysics import CONTEXT_LENGTH, get_data, DATASET_PATH, COST_END_IDX, LataccelTokenizer, MAX_ACC_DELTA, CONTROL_START_IDX
 from tqdm import trange
 from model import SimModel
 import torch
@@ -52,8 +52,9 @@ def load_segment(file):
 
 
 class Env:
-  def __init__(self, N_envs: int, root_dir: Path = DATASET_PATH, val: bool = False):
+  def __init__(self, N_envs: int, root_dir: Path = DATASET_PATH, val: bool = False, max_steps=COST_END_IDX):
     self.N_envs = N_envs
+    self.max_steps = max_steps
 
     files = sorted(list(root_dir.iterdir()))
     val_len = 5000 # 5k first segments is the test set
@@ -85,7 +86,7 @@ class Env:
     rewards = torch.from_numpy(np.exp((-tracking_error / 0.08))).reshape(-1, 1) # (N_envs, 1)
 
     obs = self._get_obs()
-    done = torch.Tensor([self.step_idx == COST_END_IDX-1] * self.N_envs).view(-1, 1) # (N_envs, 1)
+    done = torch.Tensor([(self.step_idx == self.start+self.max_steps-1 or self.step_idx == COST_END_IDX-1)] * self.N_envs).view(-1, 1) # (N_envs, 1)
 
     return obs, rewards, done
 
@@ -116,7 +117,8 @@ class Env:
     return obs
 
   def reset(self):
-    self.step_idx = CONTEXT_LENGTH # we start with a full context
+    self.start = np.random.randint(CONTEXT_LENGTH, CONTROL_START_IDX) # start with a full context
+    self.step_idx = self.start
 
     # load data for N parallels episodes
     # TODO cleanup
