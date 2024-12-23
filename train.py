@@ -16,23 +16,17 @@ import wandb
 from env import Env, PLAN_STEPS
 from model import Critic
 from tinyphysics import STEER_RANGE
-torch.autograd.set_detect_anomaly(True)
 
 @dataclass
 class Args:
   track: bool = True
   # algorithm specific arguments
-  total_timesteps: int = 2_000_000
-  learning_rate: float = 2.5e-4
+  total_timesteps: int = 3_500_000
+  learning_rate: float = 1e-3
+  num_steps: int = 20 # TODO can't be anything else?
   num_envs: int = 256 # number of parallel rollouts
-  num_steps: int = 20 # the number of steps to run for each environment per update
-  max_steps: int = 20
-  num_minibatches: int = 32 # TODO this should depend on num_envs
-  update_epochs: int = 4 # the K epochs to update the q_network
-  anneal_lr: bool = False
-  gamma: float = 0.98
-  max_grad_norm: float = 10.0 # gradient clipping
-  q_lambda: float = 0.65
+  anneal_lr: bool = True
+  max_grad_norm: float = 10.0 # gradient clipping TODO ablate?
 
 
 def linear_schedule(start_e: float, end_e: float, duration: int, t: int):
@@ -59,110 +53,63 @@ class Writer:
 if __name__ == "__main__":
   args = tyro.cli(Args)
   args.batch_size = int(args.num_envs * args.num_steps)
-  args.minibatch_size = int(args.batch_size // args.num_minibatches)
   args.num_iterations = args.total_timesteps // args.batch_size
 
   device = torch.device("cuda")
   writer = Writer(args)
 
   # env setup
-  env = Env(N_envs=args.num_envs, max_steps=args.max_steps)
+  env = Env(N_envs=args.num_envs, max_steps=args.num_steps)
 
   # agent setup
-  q_network = Critic(PLAN_STEPS).to(device)
   actor = Critic(PLAN_STEPS, bounds=STEER_RANGE[1]).to(device)
-  q_optimizer = optim.RAdam(q_network.parameters(), lr=args.learning_rate)
   actor_optimizer = optim.RAdam(actor.parameters(), lr=args.learning_rate)
 
-  # start the game
+  # training
   global_step = 0
-  start_time = time.time()
-  next_obs = env.reset()
-  next_obs = next_obs.to(device)
-  next_done = torch.zeros(args.num_envs).to(device)
-
-  # storage setup
-  obs = torch.stack([torch.zeros_like(next_obs) for _ in range(args.num_steps)])
-  rewards = torch.zeros((args.num_steps, args.num_envs)).to(device)
-  dones = torch.zeros((args.num_steps, args.num_envs)).to(device)
-  values = torch.zeros((args.num_steps, args.num_envs)).to(device)
 
   for iteration in trange(1, args.num_iterations + 1):
-    # Annealing the rate if instructed to do so.
     if args.anneal_lr:
       frac = 1.0 - (iteration - 1.0) / args.num_iterations
       lrnow = frac * args.learning_rate
-      q_optimizer.param_groups[0]["lr"] = lrnow
       actor_optimizer.param_groups[0]["lr"] = lrnow
       writer.log({'lr': lrnow}, global_step=global_step)
 
+    next_obs = env.reset()
+    next_obs = next_obs.to(device)
+
+    # storage setup
+    actions = torch.zeros((args.num_steps, args.num_envs, 1), dtype=torch.float32).to(device) # attached actions
+    states = torch.zeros((args.num_steps, args.num_envs, 3), dtype=torch.float32).to(device)
+    lataccels = torch.zeros((args.num_steps, args.num_envs),dtype=torch.long).to(device)
+    desired_lataccels = torch.zeros((args.num_steps, args.num_envs), dtype=torch.long)
+
     for step in range(0, args.num_steps):
       global_step += args.num_envs
-      obs[step] = next_obs
-      dones[step] = next_done
 
-      with torch.no_grad():
-        values[step] = q_network(next_obs).squeeze(-1)
+      # TODO: exploration noise?
+      action = actor(next_obs)
 
-      if torch.any(next_done):
-        rewards[step] = torch.zeros(args.num_envs).to(device)
-        next_obs = env.reset().to(device)
-        next_done = next_done = torch.zeros(args.num_envs).to(device)
-        continue
-      else:
-        # TODO: exploration?
-        action = actor(next_obs)
+      desired_latacel = next_obs['plan_tokens'][:, 0] # TODO is this off by one?
+      lataccel = env.lataccel_history[:, -1]
+      state = env.data['states'][:, env.step_idx]
 
-      # execute the game and log data
-      next_obs, reward, next_done = env.step(action)
-      rewards[step] = reward.squeeze(-1).to(device).detach()
-      next_done = next_done.squeeze(-1).to(device).detach()
+      actions[step] = action # (B, T, 1)
+      states[step] = state
+      desired_lataccels[step] = desired_latacel.to(torch.long)
 
-    # Compute Q(lambda) targets
-    with torch.no_grad():
-      returns = torch.zeros_like(rewards).to(device)
-      for t in reversed(range(args.num_steps)):
-        if t == args.num_steps - 1 or torch.any(next_done): # done = truncated
-          next_value = q_network(next_obs).squeeze(-1)
-          # nextnonterminal = 1.0 - next_done
-          returns[t] = rewards[t] + args.gamma * next_value # * nextnonterminal
-        else:
-          # nextnonterminal = 1.0 - dones[t + 1]
-          next_value = values[t + 1]
-          returns[t] = rewards[t] + args.gamma * (
-            args.q_lambda * returns[t + 1] + (1 - args.q_lambda) * next_value # * nextnonterminal
-          )
+      next_obs, reward, _ = env.step(action)
 
-    # flatten the batch
-    writer.log({'lambda_returns': returns.mean().cpu().item()}, global_step=global_step)
-    b_obs = torch.cat([obs[i] for i in range(obs.shape[0])], dim=0)
-    b_returns = returns.reshape(-1)
-
-    # Optimizing the Q-network
-    b_inds = np.arange(args.batch_size)
-    losses = []
-    for epoch in range(args.update_epochs):
-      np.random.shuffle(b_inds)
-      for start in range(0, args.batch_size, args.minibatch_size):
-        end = start + args.minibatch_size
-        mb_inds = b_inds[start:end]
-
-        old_val = q_network(b_obs[mb_inds].detach()).squeeze(-1)
-        loss = F.mse_loss(b_returns[mb_inds], old_val)
-
-        # optimize the model
-        q_optimizer.zero_grad()
-        loss.backward()
-        nn.utils.clip_grad_norm_(q_network.parameters(), args.max_grad_norm)
-        q_optimizer.step()
-        losses.append(loss.cpu().item())
-
-    writer.log({'q_network_loss': sum(losses)/len(losses)}, global_step=global_step)
-
-    # TODO warmup?
     # TODO minibatch?
     actor_optimizer.zero_grad()
-    actor_loss = -q_network(b_obs).mean() # max value
+
+    # run actions through the sim model
+    context_state = torch.cat((actions, states.cuda().detach()), dim=2) # TODO replace cuda w/ device, check what actually needs to be detached
+    logits = env.sim_model(context_state.transpose(1,0), lataccels.transpose(1,0).cuda())['logits'] / 0.8
+
+    # compute cross entropy with desired lataccel
+    actor_loss = torch.nn.functional.cross_entropy(logits.view(args.batch_size, -1), desired_lataccels.transpose(1,0).reshape(args.batch_size).cuda())
+
     actor_loss.backward()
     nn.utils.clip_grad_norm_(actor.parameters(), args.max_grad_norm)
     actor_optimizer.step()

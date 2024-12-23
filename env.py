@@ -9,7 +9,7 @@ from tensordict import TensorDict
 
 
 PLAN_STEPS = 20 # same as context
-MIN_LEN = COST_END_IDX+PLAN_STEPS # discard episodes if they have less steps for simplicity
+MIN_LEN = COST_END_IDX+PLAN_STEPS # discard episodes if they have less steps, for simplicity
 
 
 def load_segment(file):
@@ -74,6 +74,7 @@ class Env:
     pred = self.tokenizer.decode(new_tokens.cpu().numpy())
     current_lataccel = self.tokenizer.decode(self.lataccel_history[:, -1].cpu().numpy())
     pred = np.clip(pred, current_lataccel - MAX_ACC_DELTA, current_lataccel + MAX_ACC_DELTA)
+
     new_tokens = torch.from_numpy(self.tokenizer.encode(pred))
     self.lataccel_history = torch.cat((self.lataccel_history, new_tokens.unsqueeze(-1).cpu()), dim=1)
 
@@ -91,22 +92,17 @@ class Env:
     return obs, rewards, done
 
   def _run_model(self, actions):
-    context_states = self.data['states'][:, self.step_idx-CONTEXT_LENGTH:self.step_idx]
+    with torch.no_grad():
+      context_states = self.data['states'][:, self.step_idx-CONTEXT_LENGTH:self.step_idx]
+      self.action_history = torch.cat((self.action_history.cuda().detach(), actions.unsqueeze(1).detach()), dim=1)
 
-    # to avoid inplace operation which breaks the graph
-    context_actions = self.action_history[:, self.step_idx-CONTEXT_LENGTH+1:self.step_idx].cuda().detach()
-    context_actions = torch.cat((context_actions, actions.unsqueeze(1)), dim=1)
-
-    # inplace action to keep history
-    self.action_history = torch.cat((self.action_history.cuda().detach(), actions.unsqueeze(1).detach()), dim=1)
-
-    context_state = torch.cat((context_actions, context_states.cuda().detach()), dim=2)
-    context_tokens = self.lataccel_history[:, self.step_idx-CONTEXT_LENGTH:self.step_idx]
-    # TODO do we need to del to unload from gpu?
-    return self.sim_model(context_state, context_tokens.cuda())
+      context_state = torch.cat((self.action_history[:, -CONTEXT_LENGTH:], context_states.cuda().detach()), dim=2)
+      context_tokens = self.lataccel_history[:, self.step_idx-CONTEXT_LENGTH:self.step_idx]
+      out = self.sim_model(context_state, context_tokens.cuda())
+    return out
 
   def _get_obs(self):
-    # rerun sim model with decoded lataccel and action to embed current state for actor/critic
+    # rerun sim model with decoded lataccel and action to embed current state for actor
     h = self._run_model(self.action_history[:, -1])['h']
 
     obs =  TensorDict({
@@ -117,7 +113,9 @@ class Env:
     return obs
 
   def reset(self):
-    self.start = np.random.randint(CONTEXT_LENGTH, CONTROL_START_IDX) # start with a full context
+    self.start = np.random.randint(
+      CONTEXT_LENGTH, # always start with a full context
+      CONTROL_START_IDX)
     self.step_idx = self.start
 
     # load data for N parallels episodes
