@@ -15,13 +15,13 @@ def decode_next_token(logits, current_lataccel_tokens):
   preds = tokenizer.decode(new_tokens.cpu().numpy()) # (b ,1)
   current_lataccel = tokenizer.decode(current_lataccel_tokens.cpu().numpy())
   preds = np.clip(preds, current_lataccel - MAX_ACC_DELTA, current_lataccel + MAX_ACC_DELTA)
-  return torch.from_numpy(tokenizer.encode(preds))
+  return torch.from_numpy(tokenizer.encode(preds)) # (b,)
 
 
 # can we even optimize the actions?
 if __name__ == "__main__":
-  N_it = 100
-  N_TRAJ = 32
+  N_it = 50
+  N_TRAJ = 128
   LR = 1e-1/N_TRAJ
   seg = load_segment('./data/00000.csv')
 
@@ -33,7 +33,7 @@ if __name__ == "__main__":
   print(f'states shape: {states.shape}')
   target_lataccels = torch.Tensor(seg['target_lataccel']).cuda().unsqueeze(0).to(torch.long)
   b,t = states.shape[0:2]
-  t = 100 # shorten for testing
+  t = 250 # shorten for testing
 
   actions = torch.randn(b,t,1).cuda()
   optimized_actions = torch.randn(b,t,1).cuda()
@@ -59,8 +59,10 @@ if __name__ == "__main__":
 
       opt.param_groups[0]["lr"] = LR
       for it in range(N_it):
-        frac = 1.0 - (it - 1.0) / N_it
-        lrnow = frac * LR # TODO cosine or exp
+        # frac = 1.0 - (it - 1.0) / N_it
+        # lrnow = frac * LR
+        frac = it / N_it
+        lrnow = (np.cos(frac*np.pi) + 1) * LR / 2
         opt.param_groups[0]["lr"] = lrnow
 
         current_actions = all_actions[:, step_idx-CONTEXT_LENGTH+rollout_step:step_idx+rollout_step]
@@ -78,8 +80,9 @@ if __name__ == "__main__":
         # backwards of expand/broadcast is sum
         token_loss = token_loss # / N_TRAJ
 
-        continuity_cost = torch.mean((current_actions[:, 1:] - current_actions[:, :-1])**2)
-        loss = token_loss + continuity_cost # * 1e1
+        continuity_cost = torch.mean((actions[:, step_idx] - optimized_actions[:, step_idx-1])**2)
+
+        loss = token_loss + continuity_cost * 5
 
         opt.zero_grad()
         loss.backward()
