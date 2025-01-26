@@ -1,118 +1,97 @@
-# modified from pqn: https://docs.cleanrl.dev/rl-algorithms/pqn/#pqnpy
-import os
-import random
-import time
-from dataclasses import dataclass
-
-import numpy as np
-import tyro
-from tqdm import trange
+from env import load_segment
+from model import SimModel, Actor
 import torch
-import torch.nn as nn
-import torch.nn.functional as F
-import torch.optim as optim
-import wandb
+from tinyphysics import VOCAB_SIZE, CONTEXT_LENGTH, LataccelTokenizer, MAX_ACC_DELTA, DEL_T, LAT_ACCEL_COST_MULTIPLIER, STEER_RANGE
+from tqdm import trange
+import matplotlib.pyplot as plt
+import numpy as np
+from tensordict import TensorDict
 
-from env import Env, PLAN_STEPS
-from model import Critic
-from tinyphysics import STEER_RANGE
-
-@dataclass
-class Args:
-  track: bool = True
-  # algorithm specific arguments
-  total_timesteps: int = 3_500_000
-  learning_rate: float = 1e-3
-  num_steps: int = 20 # TODO can't be anything else?
-  num_envs: int = 256 # number of parallel rollouts
-  anneal_lr: bool = True
-  max_grad_norm: float = 10.0 # gradient clipping TODO ablate?
+LR = 1e-3
+FUTURE_LENGTH = CONTEXT_LENGTH
+N_TRAJ = 32 # parallel imagined episodes
 
 
-def linear_schedule(start_e: float, end_e: float, duration: int, t: int):
-  slope = (end_e - start_e) / duration
-  return max(slope * t + start_e, end_e)
+def decode_next_token(logits, current_lataccel_tokens):
+  # TODO check the clipping works LATER NOT NOW
+  # logits shape: (b, VOCAB_SIZE)
+  # current_lataccel_tokens shape: (b,)
+  tokenizer = LataccelTokenizer()
+  new_tokens = torch.distributions.Categorical(logits=logits).sample() # (b, 1)
+  preds = tokenizer.decode(new_tokens.cpu().numpy()) # (b ,1)
+  current_lataccel = tokenizer.decode(current_lataccel_tokens.cpu().numpy())
+  preds = np.clip(preds, current_lataccel - MAX_ACC_DELTA, current_lataccel + MAX_ACC_DELTA)
+  return torch.from_numpy(tokenizer.encode(preds)) # (b,)
 
 
-class Writer:
-  def __init__(self, args):
-    self.track = args.track
-    if args.track:
-      wandb.init(
-        project="controls_challenge_rl",
-        config=vars(args),
-        monitor_gym=True,
-      )
-  def log(self, to_log: dict, global_step: int):
-    if self.track:
-      wandb.log({**to_log, 'global_step': global_step})
-    else:
-      print(to_log)
+def learn_step(
+  sim: SimModel,
+  actor: Actor,
+  opt,
+  # init_context_tokens, # (20,)
+  # context_states, # (20*2-1, 3) # contains actions, include context and future states
+  # context_tokens, # (20, 3)
+  # target_tokens, # (19, 3) # TODO use this or maybe use the plan? dk
+  # plan_tokens, # (20*2-1,20,3)
+  # plan_states, # (20*2-1,20,3) # doesn't contain actions
+):
+  # DUMMY DATA ---
+  context_tokens=torch.randint(0,1024,(CONTEXT_LENGTH,)).cuda()
+  states=torch.randn(CONTEXT_LENGTH*2-1,3).cuda() # context + future states
+  context_actions=torch.randn(CONTEXT_LENGTH,1).cuda()
+  context_states = torch.cat((states[:CONTEXT_LENGTH], context_actions), dim=-1).cuda()
+  plan_tokens=torch.randint(0,1024,(CONTEXT_LENGTH,)).cuda()
+  plan_states=torch.randn(CONTEXT_LENGTH,3).cuda() # context + future states
+  # ---
 
+  # core learning loop:
+  # 1. get policy action A
+  A = actor(
+    context_tokens=context_tokens, # offset by one in the future wrt states bc we don't have the current action, we're predicting it
+    context_states=context_states,
+    plan_tokens=plan_tokens, # TODO ind
+    plan_states=plan_states)
+
+  print(A)
+  # TODO expand to N_TRAJ
+  # 2. use actor to rollout N_TRAJ parallel traj
+  # use cross entropy vs. target to get gradient for policy for A at each step
+
+  # 4. update policy
+
+  return A
 
 if __name__ == "__main__":
-  args = tyro.cli(Args)
-  args.batch_size = int(args.num_envs * args.num_steps)
-  args.num_iterations = args.total_timesteps // args.batch_size
+  # setup models and opt
+  device = torch.device('cuda')
+  sim_model = SimModel()
+  sim_model.load_from_onnx('./models/tinyphysics.onnx')
+  sim_model = sim_model.to(device)
+  actor = Actor(CONTEXT_LENGTH).to(device)
 
-  device = torch.device("cuda")
-  writer = Writer(args)
+  opt = torch.optim.AdamW(actor.parameters(), lr=LR)
 
-  # env setup
-  env = Env(N_envs=args.num_envs, max_steps=args.num_steps)
+  # setup data, for now single segment # later batch it, NOT NOW thought
+  seg = load_segment('./data/00000.csv')
+  # segment = {
+  #   "states": states.astype(np.float32), # (T, 3)
+  #   "target_lataccel": target_tokens, # (T)
+  #   "steer_command": np.expand_dims(data['steer_command'][:-PLAN_STEPS].astype(np.float32), -1), # (T, 1)
+  #   "plan_states": plan_states.astype(np.float32), # (T, 20, 3)
+  #   "plan_tokens": plan_tokens, # (T, 20)
+  # }
 
-  # agent setup
-  actor = Critic(PLAN_STEPS, bounds=STEER_RANGE[1]).to(device)
-  actor_optimizer = optim.RAdam(actor.parameters(), lr=args.learning_rate)
+  states = torch.Tensor(seg['states']).unsqueeze(0).to(device)
+  target_lataccels = torch.Tensor(seg['target_lataccel']).unsqueeze(0).to(torch.long).to(device)
+  b,t = states.shape[0:2]
 
-  # training
-  global_step = 0
+  # TODO setup action history, lataccel history
 
-  for iteration in trange(1, args.num_iterations + 1):
-    if args.anneal_lr:
-      frac = 1.0 - (iteration - 1.0) / args.num_iterations
-      lrnow = frac * args.learning_rate
-      actor_optimizer.param_groups[0]["lr"] = lrnow
-      writer.log({'lr': lrnow}, global_step=global_step)
-
-    next_obs = env.reset()
-    next_obs = next_obs.to(device)
-
-    # storage setup
-    actions = torch.zeros((args.num_steps, args.num_envs, 1), dtype=torch.float32).to(device) # attached actions
-    states = torch.zeros((args.num_steps, args.num_envs, 3), dtype=torch.float32).to(device)
-    lataccels = torch.zeros((args.num_steps, args.num_envs),dtype=torch.long).to(device)
-    desired_lataccels = torch.zeros((args.num_steps, args.num_envs), dtype=torch.long)
-
-    for step in range(0, args.num_steps):
-      global_step += args.num_envs
-
-      # TODO: exploration noise?
-      action = actor(next_obs)
-
-      desired_latacel = next_obs['plan_tokens'][:, 0] # TODO is this off by one?
-      lataccel = env.lataccel_history[:, -1]
-      state = env.data['states'][:, env.step_idx]
-
-      actions[step] = action # (B, T, 1)
-      states[step] = state
-      desired_lataccels[step] = desired_latacel.to(torch.long)
-
-      next_obs, reward, _ = env.step(action)
-
-    # TODO minibatch?
-    actor_optimizer.zero_grad()
-
-    # run actions through the sim model
-    context_state = torch.cat((actions, states.cuda().detach()), dim=2) # TODO replace cuda w/ device, check what actually needs to be detached
-    logits = env.sim_model(context_state.transpose(1,0), lataccels.transpose(1,0).cuda())['logits'] / 0.8
-
-    # compute cross entropy with desired lataccel
-    actor_loss = torch.nn.functional.cross_entropy(logits.view(args.batch_size, -1), desired_lataccels.transpose(1,0).reshape(args.batch_size).cuda())
-
-    actor_loss.backward()
-    nn.utils.clip_grad_norm_(actor.parameters(), args.max_grad_norm)
-    actor_optimizer.step()
-    writer.log({'actor_loss': actor_loss.cpu().item()}, global_step=global_step)
-
-  torch.save(actor.state_dict(), 'models/actor.pt')
+  # main loop
+  for step_idx in range(CONTEXT_LENGTH, t-FUTURE_LENGTH):
+    learn_step(sim_model, actor, opt)
+    # TODO get relevant data
+    # run learn step
+    # add action to history
+    # decode token, add to history
+    # if decoded token is too far off from target: terminate early
