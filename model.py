@@ -20,19 +20,18 @@ def layer_init(layer, std=np.sqrt(2), bias_const=0.0):
   return layer
 
 
-class PlanModel(nn.Module):
-  def __init__(self, plan_steps: int, dim: int, vocab_size: int):
+class PlanModel(nn.Module): # same as sim model but attention is non causal. also 2x params
+  def __init__(self, plan_steps: int, dim: int, vocab_size: int, state_size: int = 3):
     super().__init__()
     self.vocab_size, self.dim, self.plan_steps = vocab_size, dim, plan_steps
 
-    self.wt_embedding = nn.Linear(3, self.dim // 2)
+    self.wt_embedding = nn.Linear(state_size, self.dim // 2)
     self.wt2_embedding = nn.Embedding(self.vocab_size, self.dim // 2)
     self.wp_embedding = nn.Embedding(self.plan_steps, self.dim)
     self.h = nn.Sequential(*[TransformerBlock(self.dim, 4, self.plan_steps, causal=False) for _ in range(4)])
     self.layer_norm_f = nn.LayerNorm(self.dim)
 
   def forward(self, plan_states:Tensor, plan_tokens:Tensor) -> Tensor:
-    B  = plan_states.shape[0]
     allpos = torch.arange(0, self.plan_steps, device=plan_states.device).reshape(1, -1)
     tok_emb = self.wt_embedding(plan_states)
     tok2_emb = self.wt2_embedding(plan_tokens)
@@ -42,26 +41,24 @@ class PlanModel(nn.Module):
     h = tok_emb + pos_emb
     h = self.h(h)
     h = self.layer_norm_f(h)
-    return torch.mean(h, dim=-2) # (B, self.dim)
+    return torch.mean(h, dim=-2) # (b, self.dim) # TODO does taking the mean make sense?
 
 
-class Critic(nn.Module):
-  def __init__(self, plan_steps: int, bounds: Optional[float] = None):
+class Actor(nn.Module):
+  def __init__(self, context_length: int):
     super().__init__()
-    self.bounds = bounds
-    self.plan_model = PlanModel(plan_steps, N_EMBED, VOCAB_SIZE)
-    self.critic_head = nn.Sequential(
+    self.plan_model = PlanModel(context_length, N_EMBED, VOCAB_SIZE, 3)
+    self.context_model = PlanModel(context_length, N_EMBED, VOCAB_SIZE, 4) # context model also has access to actions
+    self.action_head = nn.Sequential(
       FeedForward(N_EMBED*2, N_EMBED*2),
-      layer_init(nn.Linear(N_EMBED*2, 1))
+      layer_init(nn.Linear(N_EMBED*2, 1)) # start with small actions # TODO is this needed
     )
 
-  def forward(self, obs: TensorDict) -> Dict[str,Tensor]:
-    h_plan = self.plan_model(obs['plan_states'], obs['plan_tokens'])
-    h = torch.cat([obs['h'], h_plan], dim=-1)
-    out = self.critic_head(h)
-    if self.bounds:
-      out = torch.tanh(out) * self.bounds
-    return out
+  def forward(self, context_tokens, context_states, plan_tokens, plan_states) -> Dict[str,Tensor]:
+    h_context = self.context_model(context_states, context_tokens)
+    h_plan = self.plan_model(plan_states, plan_tokens)
+    h = torch.cat([h_context, h_plan], dim=-1)
+    return self.action_head(h)
 
 
 class SimModel(nn.Module):
@@ -204,5 +201,5 @@ if __name__ == "__main__":
     'plan_tokens': torch.randint(VOCAB_SIZE, (B,T)),
     'h': torch.randn(B, N_EMBED)
   })
-  critic = Critic(20)
+  critic = Actor(20)
   critic(dummy_inputs)
