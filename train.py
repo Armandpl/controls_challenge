@@ -10,9 +10,11 @@ from tensordict import TensorDict
 from tqdm import trange
 from pathlib import Path
 
-LR = 1e-3
 FUTURE_LENGTH = CONTEXT_LENGTH
-N_TRAJ = 32 # parallel imagined episodes
+N_TRAJ = 64 # parallel imagined episodes
+LR = 1e-3 / N_TRAJ
+MAX_DIFF = 0.8
+MAX_RETRIES = 20 # how may restarts of the episode
 
 
 def learn_step(
@@ -33,24 +35,30 @@ def learn_step(
     plan_tokens=plan_tokens[CONTEXT_LENGTH-1], # TODO this the right index?
     plan_states=plan_states[CONTEXT_LENGTH-1])
 
-  # expand to N_TRAJ
+  # 2. expand to N_TRAJ and rollout with the same policy
   b_tokens = torch.cat(( # include context tokens + tokens we'll decode
     context_tokens.clone().expand(N_TRAJ, -1),
     torch.zeros(N_TRAJ, CONTEXT_LENGTH, dtype=torch.long, device=context_tokens.device)), dim=1)
   b_states = states.clone().expand(N_TRAJ, -1, -1) # (T, 3) -> (B, T, 3)
-  b_actions = torch.cat((context_actions, A), dim=0).expand(N_TRAJ, -1, -1) # don't clone this one we need the gradients to flow
+  b_actions = torch.cat((context_actions.detach(), A), dim=0).expand(N_TRAJ, -1, -1) # don't clone this one we need the gradients to flow
 
   # also expand plans
   b_plan_tokens = plan_tokens.expand(N_TRAJ, -1, -1)
   b_plan_states = plan_states.expand(N_TRAJ, -1, -1, -1)
 
-  total_loss = 0.
+  loss = 0.
   for step_idx in range(CONTEXT_LENGTH, CONTEXT_LENGTH*2):
     # decode next tokens
     b_states_with_actions = torch.cat((b_actions[:, -CONTEXT_LENGTH:], b_states[:,step_idx-CONTEXT_LENGTH:step_idx]), dim=-1)
     logits = sim_model(
       states=b_states_with_actions,
       tokens=b_tokens[:, step_idx-CONTEXT_LENGTH:step_idx])['logits'][:, -1]
+
+    # compute loss
+    loss += torch.nn.functional.cross_entropy(
+      logits,
+      b_plan_tokens[:, step_idx, 0]
+    ) / CONTEXT_LENGTH
 
     b_tokens[:, step_idx] = decode_next_token(logits, b_tokens[:,step_idx-1])
 
@@ -60,14 +68,23 @@ def learn_step(
       # context_states=b_states[:, step_idx-CONTEXT_LENGTH+1:step_idx+1],
       context_states=b_states_with_actions, # TODO double check
       plan_tokens=b_plan_tokens[:, step_idx],
-      plan_states=b_plan_states[:, step_idx]).unsqueeze(-1)
+      plan_states=b_plan_states[:, step_idx]).unsqueeze(-1).detach()
     b_actions = torch.cat((b_actions, next_actions), dim=1)
 
-    # compute loss
-
   # update policy
+  opt.zero_grad()
+  loss.backward()
+  grad_norm = torch.nn.utils.clip_grad_norm_(actor.parameters(), float('inf'))
+  print(f'grad norm: {grad_norm}')
+  print(f'loss: {loss}')
+  opt.step()
 
-  # maybe re-choose action with updated policy?
+  # re-choose action with updated policy?
+  A = actor(
+    context_tokens=context_tokens, # offset by one in the future wrt states bc we don't have the current action, we're predicting it
+    context_states=torch.cat((context_actions[:CONTEXT_LENGTH], states[:CONTEXT_LENGTH]), dim=-1),
+    plan_tokens=plan_tokens[CONTEXT_LENGTH-1], # TODO this the right index?
+    plan_states=plan_states[CONTEXT_LENGTH-1])
 
   return A, b_tokens[:, CONTEXT_LENGTH:] # also return b_tokens for plotting imagined trajectories
 
@@ -79,8 +96,10 @@ def main():
   sim_model.load_from_onnx('./models/tinyphysics.onnx')
   sim_model = sim_model.to(device)
   actor = Actor(CONTEXT_LENGTH).to(device)
+  tokenizer = LataccelTokenizer()
 
   plot_output_dir = Path("vid")
+  plot_count = 0
 
   opt = torch.optim.AdamW(actor.parameters(), lr=LR)
 
@@ -104,32 +123,36 @@ def main():
   lataccel_history = torch.Tensor(seg['target_lataccel']).unsqueeze(0).to(torch.long).to(device) # will get overwritten
 
   # main loop
-  # for step_idx in trange(CONTEXT_LENGTH, t-FUTURE_LENGTH):
-  for step_idx in trange(CONTEXT_LENGTH, 150):
-    next_action, imagined_trajectories = learn_step(
-      sim_model,
-      actor,
-      opt,
-      # TODO 0 index, no batching for now, single seg
-      # TODO we index all those tensor the same way. make them a tensor dict and index once?
-      context_tokens=lataccel_history[0, step_idx-CONTEXT_LENGTH:step_idx],
-      context_actions=actions[0, step_idx-CONTEXT_LENGTH:step_idx],
-      states=states[0, step_idx-CONTEXT_LENGTH:step_idx+CONTEXT_LENGTH],
-      plan_tokens=plan_tokens[0, step_idx-CONTEXT_LENGTH:step_idx+CONTEXT_LENGTH],
-      plan_states=plan_states[0, step_idx-CONTEXT_LENGTH:step_idx+CONTEXT_LENGTH],
-    )
-    # add action to history
-    actions[:, step_idx] = next_action.detach()
-    # decode token, add to history
-    logits = sim_model(
-      states=torch.cat((actions[0, step_idx-CONTEXT_LENGTH:step_idx], states[0, step_idx-CONTEXT_LENGTH:step_idx]), dim=-1),
-      tokens=lataccel_history[0, step_idx-CONTEXT_LENGTH:step_idx])['logits'][:, -1]
-    next_token = decode_next_token(logits, lataccel_history[0, step_idx-1])
-    lataccel_history[0, step_idx] = next_token.to(device)
+  for step_idx in range(MAX_RETRIES):
+    for step_idx in trange(CONTEXT_LENGTH, t-FUTURE_LENGTH):
+      next_action, imagined_trajectories = learn_step(
+        sim_model,
+        actor,
+        opt,
+        # TODO 0 index, no batching for now, single seg
+        # TODO we index all those tensor the same way. make them a tensor dict and index once?
+        context_tokens=lataccel_history[0, step_idx-CONTEXT_LENGTH:step_idx],
+        context_actions=actions[0, step_idx-CONTEXT_LENGTH:step_idx],
+        states=states[0, step_idx-CONTEXT_LENGTH:step_idx+CONTEXT_LENGTH],
+        plan_tokens=plan_tokens[0, step_idx-CONTEXT_LENGTH:step_idx+CONTEXT_LENGTH],
+        plan_states=plan_states[0, step_idx-CONTEXT_LENGTH:step_idx+CONTEXT_LENGTH],
+      )
+      # add action to history
+      actions[:, step_idx] = next_action.detach()
+      # decode token, add to history
+      logits = sim_model(
+        states=torch.cat((actions[0, step_idx-CONTEXT_LENGTH:step_idx], states[0, step_idx-CONTEXT_LENGTH:step_idx]), dim=-1),
+        tokens=lataccel_history[0, step_idx-CONTEXT_LENGTH:step_idx])['logits'][:, -1]
+      next_token = decode_next_token(logits, lataccel_history[0, step_idx-1])
+      lataccel_history[0, step_idx] = next_token.to(device)
 
-    # TODO if decoded token is too far off from target: terminate early
+      plot_count = plot_step(step_idx, lataccel_history, target_lataccels, actions, imagined_trajectories, output_dir=plot_output_dir, plot_count=plot_count)
 
-    plot_step(step_idx, lataccel_history, target_lataccels, actions, imagined_trajectories, output_dir=plot_output_dir)
+      # TODO if decoded token is too far off from target: terminate early
+      diff = tokenizer.decode(next_token.cpu().numpy()) - tokenizer.decode(target_lataccels[0, step_idx].cpu().numpy())
+      print(f'diff: {diff}')
+      if abs(diff) > MAX_DIFF:
+        break
 
 
 def decode_next_token(logits, current_lataccel_tokens):
@@ -144,7 +167,7 @@ def decode_next_token(logits, current_lataccel_tokens):
   return torch.from_numpy(tokenizer.encode(preds)) # (b,)
 
 
-def plot_step(step_idx, lataccel_history, target_lataccels, actions, rollout_lataccels, output_dir:Path):
+def plot_step(step_idx, lataccel_history, target_lataccels, actions, rollout_lataccels, output_dir:Path, plot_count):
   tokenizer = LataccelTokenizer()
   lataccels_to_plot = tokenizer.decode(lataccel_history[0].cpu().numpy())
   target_lataccels_to_plot = tokenizer.decode(target_lataccels[0].cpu().numpy())
@@ -169,8 +192,9 @@ def plot_step(step_idx, lataccel_history, target_lataccels, actions, rollout_lat
   plt.ylim(STEER_RANGE[0], STEER_RANGE[1])
 
   plt.tight_layout()
-  plt.savefig(output_dir / f'{str(step_idx).zfill(4)}.png')
+  plt.savefig(output_dir / f'{str(plot_count).zfill(4)}.png')
   plt.close()
+  return plot_count+1
 
 
 if __name__ == "__main__":
