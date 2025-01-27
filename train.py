@@ -30,27 +30,17 @@ def learn_step(
   sim: SimModel,
   actor: Actor,
   opt,
-  # init_context_tokens, # (20,)
-  # context_states, # (20*2-1, 3) # contains actions, include context and future states
-  # context_tokens, # (20, 3)
-  # target_tokens, # (19, 3) # TODO use this or maybe use the plan? dk
-  # plan_tokens, # (20*2-1,20,3)
-  # plan_states, # (20*2-1,20,3) # doesn't contain actions
+  context_tokens, # (20, 3)
+  context_actions, # (20, 1)
+  states, # (20*2, 3) # contains actions, include context and future states
+  plan_tokens, # (20*2,20,3)
+  plan_states, # (20*2,20,3) # doesn't contain actions
 ):
-  # DUMMY DATA ---
-  context_tokens=torch.randint(0,1024,(CONTEXT_LENGTH,)).cuda()
-  states=torch.randn(CONTEXT_LENGTH*2,3).cuda() # context + future states
-  context_actions=torch.randn(CONTEXT_LENGTH,1).cuda()
-  context_states = torch.cat((states[:CONTEXT_LENGTH], context_actions), dim=-1).cuda()
-  plan_tokens=torch.randint(0,1024,(CONTEXT_LENGTH*2,FUTURE_LENGTH,)).cuda()
-  plan_states=torch.randn(CONTEXT_LENGTH*2,FUTURE_LENGTH,3).cuda() # context + future states
-  # ---
-
   # core learning loop:
   # 1. get policy action A
   A = actor(
     context_tokens=context_tokens, # offset by one in the future wrt states bc we don't have the current action, we're predicting it
-    context_states=context_states,
+    context_states=torch.cat((context_actions[:CONTEXT_LENGTH], states[:CONTEXT_LENGTH]), dim=-1),
     plan_tokens=plan_tokens[CONTEXT_LENGTH-1], # TODO this the right index?
     plan_states=plan_states[CONTEXT_LENGTH-1])
 
@@ -68,7 +58,7 @@ def learn_step(
   total_loss = 0.
   for step_idx in trange(CONTEXT_LENGTH, CONTEXT_LENGTH*2):
     # decode next tokens
-    b_states_with_actions = torch.cat((b_states[:,step_idx-CONTEXT_LENGTH:step_idx], b_actions[:, -CONTEXT_LENGTH:]), dim=-1)
+    b_states_with_actions = torch.cat((b_actions[:, -CONTEXT_LENGTH:], b_states[:,step_idx-CONTEXT_LENGTH:step_idx]), dim=-1)
     logits = sim_model(
       states=b_states_with_actions,
       tokens=b_tokens[:, step_idx-CONTEXT_LENGTH:step_idx])['logits'][:, -1]
@@ -90,7 +80,7 @@ def learn_step(
 
   # maybe re-choose action with updated policy?
 
-  return A
+  return A, b_tokens # also return b_tokens for plotting imagined trajectories
 
 if __name__ == "__main__":
   # setup models and opt
@@ -102,7 +92,7 @@ if __name__ == "__main__":
 
   opt = torch.optim.AdamW(actor.parameters(), lr=LR)
 
-  # setup data, for now single segment # later batch it, NOT NOW thought
+  # setup data, for now single segment # TODO batch it
   seg = load_segment('./data/00000.csv')
   # segment = {
   #   "states": states.astype(np.float32), # (T, 3)
@@ -113,16 +103,30 @@ if __name__ == "__main__":
   # }
 
   states = torch.Tensor(seg['states']).unsqueeze(0).to(device)
+  plan_states = torch.Tensor(seg['plan_states']).unsqueeze(0).to(device)
+  plan_tokens = torch.Tensor(seg['plan_tokens']).unsqueeze(0).to(torch.long).to(device)
   target_lataccels = torch.Tensor(seg['target_lataccel']).unsqueeze(0).to(torch.long).to(device)
   b,t = states.shape[0:2]
 
-  # TODO setup action history, lataccel history
+  actions = torch.Tensor(seg['steer_command']).unsqueeze(0).to(device)
+  lataccel_history = torch.Tensor(seg['target_lataccel']).unsqueeze(0).to(torch.long).to(device) # will get overwritten
+
 
   # main loop
   for step_idx in range(CONTEXT_LENGTH, t-FUTURE_LENGTH):
-    learn_step(sim_model, actor, opt)
-    # TODO get relevant data
-    # run learn step
+    next_action, imagined_trajectories = learn_step(
+      sim_model,
+      actor,
+      opt,
+      # TODO 0 index, no batching for now, single seg
+      # TODO we index all those tensor the same way. make them a tensor dict and index once?
+      context_tokens=lataccel_history[0, step_idx-CONTEXT_LENGTH:step_idx],
+      context_actions=actions[0, step_idx-CONTEXT_LENGTH:step_idx],
+      states=states[0, step_idx-CONTEXT_LENGTH:step_idx+CONTEXT_LENGTH],
+      plan_tokens=plan_tokens[0, step_idx-CONTEXT_LENGTH:step_idx+CONTEXT_LENGTH],
+      plan_states=plan_states[0, step_idx-CONTEXT_LENGTH:step_idx+CONTEXT_LENGTH],
+    )
     # add action to history
     # decode token, add to history
     # if decoded token is too far off from target: terminate early
+    break
