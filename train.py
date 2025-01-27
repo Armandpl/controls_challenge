@@ -7,13 +7,15 @@ import matplotlib.pyplot as plt
 import numpy as np
 from tensordict import TensorDict
 
+from tqdm import trange
+
 LR = 1e-3
 FUTURE_LENGTH = CONTEXT_LENGTH
 N_TRAJ = 32 # parallel imagined episodes
 
 
 def decode_next_token(logits, current_lataccel_tokens):
-  # TODO check the clipping works LATER NOT NOW
+  # TODO check the clipping works
   # logits shape: (b, VOCAB_SIZE)
   # current_lataccel_tokens shape: (b,)
   tokenizer = LataccelTokenizer()
@@ -37,11 +39,11 @@ def learn_step(
 ):
   # DUMMY DATA ---
   context_tokens=torch.randint(0,1024,(CONTEXT_LENGTH,)).cuda()
-  states=torch.randn(CONTEXT_LENGTH*2-1,3).cuda() # context + future states
+  states=torch.randn(CONTEXT_LENGTH*2,3).cuda() # context + future states
   context_actions=torch.randn(CONTEXT_LENGTH,1).cuda()
   context_states = torch.cat((states[:CONTEXT_LENGTH], context_actions), dim=-1).cuda()
-  plan_tokens=torch.randint(0,1024,(CONTEXT_LENGTH,)).cuda()
-  plan_states=torch.randn(CONTEXT_LENGTH,3).cuda() # context + future states
+  plan_tokens=torch.randint(0,1024,(CONTEXT_LENGTH*2,FUTURE_LENGTH,)).cuda()
+  plan_states=torch.randn(CONTEXT_LENGTH*2,FUTURE_LENGTH,3).cuda() # context + future states
   # ---
 
   # core learning loop:
@@ -49,15 +51,44 @@ def learn_step(
   A = actor(
     context_tokens=context_tokens, # offset by one in the future wrt states bc we don't have the current action, we're predicting it
     context_states=context_states,
-    plan_tokens=plan_tokens, # TODO ind
-    plan_states=plan_states)
+    plan_tokens=plan_tokens[CONTEXT_LENGTH-1], # TODO this the right index?
+    plan_states=plan_states[CONTEXT_LENGTH-1])
 
-  print(A)
-  # TODO expand to N_TRAJ
-  # 2. use actor to rollout N_TRAJ parallel traj
-  # use cross entropy vs. target to get gradient for policy for A at each step
+  # expand to N_TRAJ
+  b_tokens = torch.cat(( # include context tokens + tokens we'll decode
+    context_tokens.clone().expand(N_TRAJ, -1),
+    torch.zeros(N_TRAJ, CONTEXT_LENGTH, dtype=torch.long, device=context_tokens.device)), dim=1)
+  b_states = states.clone().expand(N_TRAJ, -1, -1) # (T, 3) -> (B, T, 3)
+  b_actions = torch.cat((context_actions, A), dim=0).expand(N_TRAJ, -1, -1) # don't clone this one we need the gradients to flow
 
-  # 4. update policy
+  # also expand plans
+  b_plan_tokens = plan_tokens.expand(N_TRAJ, -1, -1)
+  b_plan_states = plan_states.expand(N_TRAJ, -1, -1, -1)
+
+  total_loss = 0.
+  for step_idx in trange(CONTEXT_LENGTH, CONTEXT_LENGTH*2):
+    # decode next tokens
+    b_states_with_actions = torch.cat((b_states[:,step_idx-CONTEXT_LENGTH:step_idx], b_actions[:, -CONTEXT_LENGTH:]), dim=-1)
+    logits = sim_model(
+      states=b_states_with_actions,
+      tokens=b_tokens[:, step_idx-CONTEXT_LENGTH:step_idx])['logits'][:, -1]
+
+    b_tokens[:, step_idx] = decode_next_token(logits, b_tokens[:,step_idx-1])
+
+    # choose next actions
+    next_actions = actor(
+      context_tokens=b_tokens[:, step_idx-CONTEXT_LENGTH+1:step_idx+1],
+      # context_states=b_states[:, step_idx-CONTEXT_LENGTH+1:step_idx+1],
+      context_states=b_states_with_actions, # TODO double check
+      plan_tokens=b_plan_tokens[:, step_idx],
+      plan_states=b_plan_states[:, step_idx]).unsqueeze(-1)
+    b_actions = torch.cat((b_actions, next_actions), dim=1)
+
+    # compute loss
+
+  # update policy
+
+  # maybe re-choose action with updated policy?
 
   return A
 
