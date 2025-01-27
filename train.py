@@ -8,26 +8,15 @@ import numpy as np
 from tensordict import TensorDict
 
 from tqdm import trange
+from pathlib import Path
 
 LR = 1e-3
 FUTURE_LENGTH = CONTEXT_LENGTH
 N_TRAJ = 32 # parallel imagined episodes
 
 
-def decode_next_token(logits, current_lataccel_tokens):
-  # TODO check the clipping works
-  # logits shape: (b, VOCAB_SIZE)
-  # current_lataccel_tokens shape: (b,)
-  tokenizer = LataccelTokenizer()
-  new_tokens = torch.distributions.Categorical(logits=logits).sample() # (b, 1)
-  preds = tokenizer.decode(new_tokens.cpu().numpy()) # (b ,1)
-  current_lataccel = tokenizer.decode(current_lataccel_tokens.cpu().numpy())
-  preds = np.clip(preds, current_lataccel - MAX_ACC_DELTA, current_lataccel + MAX_ACC_DELTA)
-  return torch.from_numpy(tokenizer.encode(preds)) # (b,)
-
-
 def learn_step(
-  sim: SimModel,
+  sim_model: SimModel,
   actor: Actor,
   opt,
   context_tokens, # (20, 3)
@@ -56,7 +45,7 @@ def learn_step(
   b_plan_states = plan_states.expand(N_TRAJ, -1, -1, -1)
 
   total_loss = 0.
-  for step_idx in trange(CONTEXT_LENGTH, CONTEXT_LENGTH*2):
+  for step_idx in range(CONTEXT_LENGTH, CONTEXT_LENGTH*2):
     # decode next tokens
     b_states_with_actions = torch.cat((b_actions[:, -CONTEXT_LENGTH:], b_states[:,step_idx-CONTEXT_LENGTH:step_idx]), dim=-1)
     logits = sim_model(
@@ -80,15 +69,18 @@ def learn_step(
 
   # maybe re-choose action with updated policy?
 
-  return A, b_tokens # also return b_tokens for plotting imagined trajectories
+  return A, b_tokens[:, CONTEXT_LENGTH:] # also return b_tokens for plotting imagined trajectories
 
-if __name__ == "__main__":
+
+def main():
   # setup models and opt
   device = torch.device('cuda')
   sim_model = SimModel()
   sim_model.load_from_onnx('./models/tinyphysics.onnx')
   sim_model = sim_model.to(device)
   actor = Actor(CONTEXT_LENGTH).to(device)
+
+  plot_output_dir = Path("vid")
 
   opt = torch.optim.AdamW(actor.parameters(), lr=LR)
 
@@ -111,9 +103,9 @@ if __name__ == "__main__":
   actions = torch.Tensor(seg['steer_command']).unsqueeze(0).to(device)
   lataccel_history = torch.Tensor(seg['target_lataccel']).unsqueeze(0).to(torch.long).to(device) # will get overwritten
 
-
   # main loop
-  for step_idx in range(CONTEXT_LENGTH, t-FUTURE_LENGTH):
+  # for step_idx in trange(CONTEXT_LENGTH, t-FUTURE_LENGTH):
+  for step_idx in trange(CONTEXT_LENGTH, 150):
     next_action, imagined_trajectories = learn_step(
       sim_model,
       actor,
@@ -127,6 +119,59 @@ if __name__ == "__main__":
       plan_states=plan_states[0, step_idx-CONTEXT_LENGTH:step_idx+CONTEXT_LENGTH],
     )
     # add action to history
+    actions[:, step_idx] = next_action.detach()
     # decode token, add to history
-    # if decoded token is too far off from target: terminate early
-    break
+    logits = sim_model(
+      states=torch.cat((actions[0, step_idx-CONTEXT_LENGTH:step_idx], states[0, step_idx-CONTEXT_LENGTH:step_idx]), dim=-1),
+      tokens=lataccel_history[0, step_idx-CONTEXT_LENGTH:step_idx])['logits'][:, -1]
+    next_token = decode_next_token(logits, lataccel_history[0, step_idx-1])
+    lataccel_history[0, step_idx] = next_token.to(device)
+
+    # TODO if decoded token is too far off from target: terminate early
+
+    plot_step(step_idx, lataccel_history, target_lataccels, actions, imagined_trajectories, output_dir=plot_output_dir)
+
+
+def decode_next_token(logits, current_lataccel_tokens):
+  # TODO check the clipping works
+  # logits shape: (b, VOCAB_SIZE)
+  # current_lataccel_tokens shape: (b,)
+  tokenizer = LataccelTokenizer()
+  new_tokens = torch.distributions.Categorical(logits=logits).sample() # (b, 1)
+  preds = tokenizer.decode(new_tokens.cpu().numpy()) # (b ,1)
+  current_lataccel = tokenizer.decode(current_lataccel_tokens.cpu().numpy())
+  preds = np.clip(preds, current_lataccel - MAX_ACC_DELTA, current_lataccel + MAX_ACC_DELTA)
+  return torch.from_numpy(tokenizer.encode(preds)) # (b,)
+
+
+def plot_step(step_idx, lataccel_history, target_lataccels, actions, rollout_lataccels, output_dir:Path):
+  tokenizer = LataccelTokenizer()
+  lataccels_to_plot = tokenizer.decode(lataccel_history[0].cpu().numpy())
+  target_lataccels_to_plot = tokenizer.decode(target_lataccels[0].cpu().numpy())
+  actions_to_plot = actions[0].cpu().numpy()
+
+  rollout_lataccels = tokenizer.decode(rollout_lataccels.cpu().numpy())
+
+  plt.figure(figsize=(10,7))
+  plt.subplot(2,1,1)
+  plt.plot(lataccels_to_plot, label='predicted')
+  plt.plot(target_lataccels_to_plot, label='target')
+  for rollout_lataccel in rollout_lataccels:
+    plt.plot(np.arange(step_idx+1, step_idx+CONTEXT_LENGTH+1), rollout_lataccel, alpha=0.2, color='gray')
+  plt.legend()
+  plt.title('Lateral Acceleration')
+  plt.grid(True)
+
+  plt.subplot(2,1,2)
+  plt.plot(actions_to_plot)
+  plt.title('Actions')
+  plt.grid(True)
+  plt.ylim(STEER_RANGE[0], STEER_RANGE[1])
+
+  plt.tight_layout()
+  plt.savefig(output_dir / f'{str(step_idx).zfill(4)}.png')
+  plt.close()
+
+
+if __name__ == "__main__":
+  main()
