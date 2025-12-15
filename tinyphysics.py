@@ -43,6 +43,19 @@ FuturePlan = namedtuple('FuturePlan', ['lataccel', 'roll_lataccel', 'v_ego', 'a_
 DATASET_URL = "https://huggingface.co/datasets/commaai/commaSteeringControl/resolve/main/data/SYNTHETIC_V0.zip"
 DATASET_PATH = Path(__file__).resolve().parent / "data"
 
+
+def get_data(data_path: str) -> pd.DataFrame:
+  df = pd.read_csv(data_path)
+  processed_df = pd.DataFrame({
+    'roll_lataccel': np.sin(df['roll'].values) * ACC_G,
+    'v_ego': df['vEgo'].values,
+    'a_ego': df['aEgo'].values,
+    'target_lataccel': df['targetLateralAcceleration'].values,
+    'steer_command': -df['steerCommand'].values  # steer commands are logged with left-positive convention but this simulator uses right-positive
+  })
+  return processed_df
+
+
 class LataccelTokenizer:
   def __init__(self):
     self.vocab_size = VOCAB_SIZE
@@ -99,7 +112,7 @@ class TinyPhysicsSimulator:
   def __init__(self, model: TinyPhysicsModel, data_path: str, controller: BaseController, debug: bool = False) -> None:
     self.data_path = data_path
     self.sim_model = model
-    self.data = self.get_data(data_path)
+    self.data = get_data(data_path)
     self.controller = controller
     self.debug = debug
     self.reset()
@@ -115,17 +128,6 @@ class TinyPhysicsSimulator:
     self.current_lataccel = self.current_lataccel_history[-1]
     seed = int(md5(self.data_path.encode()).hexdigest(), 16) % 10**4
     np.random.seed(seed)
-
-  def get_data(self, data_path: str) -> pd.DataFrame:
-    df = pd.read_csv(data_path)
-    processed_df = pd.DataFrame({
-      'roll_lataccel': np.sin(df['roll'].values) * ACC_G,
-      'v_ego': df['vEgo'].values,
-      'a_ego': df['aEgo'].values,
-      'target_lataccel': df['targetLateralAcceleration'].values,
-      'steer_command': -df['steerCommand'].values  # steer commands are logged with left-positive convention but this simulator uses right-positive
-    })
-    return processed_df
 
   def sim_step(self, step_idx: int) -> None:
     pred = self.sim_model.get_current_lataccel(
